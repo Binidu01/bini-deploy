@@ -11,7 +11,8 @@ import {
 } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isatty } from 'node:tty';
 import { styleText, parseArgs as nodeParseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
@@ -126,7 +127,8 @@ const checkbox = async <T extends string>(o: {
   }
 };
 
-const GITHUB_URL_REGEX = /^https:\/\/github\.com\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
+// Letters, digits, "_", "-" and "." are all valid in GitHub owner and repository names.
+const GITHUB_URL_REGEX = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MAX_API_SCAN_DEPTH = 100;
 const API_EXTS = ['.ts', '.js'] as const;
 
@@ -144,33 +146,175 @@ const DEFAULT_BRANCH = 'main';
 const DEFAULT_COMMIT_MESSAGE = 'chore: add deployment configuration';
 
 /**
- * Vite `base` as a path prefix without trailing slash ('' for root).
- * Reads BINI_BASE / VITE_BASE / BASE env first, then falls back to scanning
- * vite.config.* for `base: '...'`.
+ * Turns any common GitHub remote spelling into `https://github.com/owner/repo`:
+ * `git@github.com:o/r.git`, `ssh://git@github.com/o/r`, `https://user:token@github.com/o/r.git/`, http, www.
+ * Credentials are dropped so they are never printed or stored.
  */
-function detectRouterBase(cwd = process.cwd()): string {
+function normalizeGithubUrl(raw: string): string {
+  let s = raw.trim();
+  const ssh = /^(?:ssh:\/\/)?git@github\.com[:/](.+)$/i.exec(s);
+  if (ssh) s = `https://github.com/${ssh[1]}`;
+  s = s.replace(/^http:\/\//i, 'https://');
+  s = s.replace(/^https:\/\/[^@/]+@github\.com/i, 'https://github.com');
+  s = s.replace(/^https:\/\/(?:www\.)?github\.com/i, 'https://github.com');
+  return s.replace(/\/+$/, '').replace(/\.git$/i, '');
+}
+
+/** `owner/repo` for a GitHub URL in any spelling. */
+function repoSlug(githubRepo: string): string {
+  return normalizeGithubUrl(githubRepo).replace(/^https:\/\/github\.com\//i, '');
+}
+
+/** Vite `base` as a path prefix without trailing slash ('' for root). */
+function baseToPrefix(rawBase: string): string {
+  let raw = rawBase.trim();
+  if (!raw || raw === '/' || raw === '.' || raw === './') return '';
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      raw = new URL(raw).pathname;
+    } catch {
+      return '';
+    }
+  }
+  const stripped = raw.replace(/^\/+|\/+$/g, '');
+  return stripped ? `/${stripped}` : '';
+}
+
+// ─── Reading the project through its own bini-router / vite ──────────────────
+
+function pickExportEntry(exp: unknown): string | null {
+  if (typeof exp === 'string') return exp;
+  if (Array.isArray(exp)) {
+    for (const item of exp) {
+      const hit = pickExportEntry(item);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (exp && typeof exp === 'object') {
+    const obj = exp as Record<string, unknown>;
+    for (const key of ['import', 'node', 'default']) {
+      if (key in obj) {
+        const hit = pickExportEntry(obj[key]);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Imports a package the way the project would. Works for ESM-only packages, which
+ * `require.resolve` cannot resolve. Returns null when it is not installed or fails to load.
+ */
+async function importFromProject(cwd: string, name: string): Promise<any | null> {
+  try {
+    const resolved = createRequire(path.join(cwd, 'package.json')).resolve(name);
+    return await import(pathToFileURL(resolved).href);
+  } catch {
+    /* ESM-only package or not installed: read its package.json below */
+  }
+  try {
+    let dir = cwd;
+    for (;;) {
+      const pkgFile = path.join(dir, 'node_modules', name, 'package.json');
+      if (existsSync(pkgFile)) {
+        const pkg = JSON.parse(readFileSync(pkgFile, 'utf8')) as {
+          exports?: unknown;
+          module?: string;
+          main?: string;
+        };
+        const rootExport =
+          pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) && '.' in (pkg.exports as object)
+            ? (pkg.exports as Record<string, unknown>)['.']
+            : pkg.exports;
+        const entry = pickExportEntry(rootExport) ?? pkg.module ?? pkg.main ?? 'index.js';
+        return await import(pathToFileURL(path.join(path.dirname(pkgFile), entry)).href);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Vite `base` as the project's vite.config resolves it (handles `base: process.env.X` and function configs). */
+async function readViteBase(cwd: string): Promise<string | null> {
+  const vite = await importFromProject(cwd, 'vite');
+  if (typeof vite?.loadConfigFromFile !== 'function') return null;
+  const loaded = await vite.loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, cwd);
+  if (!loaded) return null;
+  const base = (loaded.config as { base?: unknown }).base;
+  return typeof base === 'string' ? base : '/';
+}
+
+/**
+ * Fallback when the project's vite cannot be loaded: BINI_BASE / VITE_BASE / BASE env,
+ * then a scan of vite.config.* for a literal `base: '...'`.
+ */
+function detectBaseFallback(cwd: string): string {
   for (const key of ['BINI_BASE', 'VITE_BASE', 'BASE']) {
     const raw = process.env[key]?.trim();
     if (raw === undefined) continue;
-    if (!raw || raw === '/' || raw === '.' || raw === './') return '';
-    return '/' + raw.replace(/^\/+|\/+$/g, '');
+    return baseToPrefix(raw);
   }
   for (const name of ['vite.config.ts', 'vite.config.js', 'vite.config.mts', 'vite.config.mjs']) {
     const file = path.join(cwd, name);
     if (!existsSync(file)) continue;
     try {
-      const text = readFileSync(file, 'utf8');
-      const m = /\bbase\s*:\s*['"]([^'"]+)['"]/.exec(text);
-      if (m) {
-        const raw = m[1].trim();
-        if (!raw || raw === '/' || raw === '.' || raw === './') return '';
-        return '/' + raw.replace(/^\/+|\/+$/g, '');
-      }
+      const m = /\bbase\s*:\s*['"]([^'"]+)['"]/.exec(readFileSync(file, 'utf8'));
+      if (m) return baseToPrefix(m[1]);
     } catch {
       /* ignore */
     }
   }
   return '';
+}
+
+interface ProjectInfo {
+  /** Router base as a path prefix ('' for root). */
+  base: string;
+  /** The project has at least one API route (same scan the router uses). */
+  hasApi: boolean;
+}
+
+/**
+ * Asks the project's own bini-router and vite instead of re-implementing their rules, so the generated
+ * adapters always agree with what the build produced. Each part falls back to a local heuristic.
+ */
+async function resolveProjectInfo(cwd = process.cwd(), apiDir?: string): Promise<ProjectInfo> {
+  const appDir = path.join(cwd, 'src', 'app');
+  const api = apiDir ?? path.join(appDir, 'api');
+
+  let router: any = null;
+  try {
+    router = await importFromProject(cwd, 'bini-router');
+  } catch {
+    router = null;
+  }
+
+  let hasApi: boolean | null = null;
+  if (typeof router?.generateBuildManifest === 'function') {
+    try {
+      hasApi = (router.generateBuildManifest(appDir, api).routes as unknown[]).length > 0;
+    } catch {
+      hasApi = null;
+    }
+  }
+  if (hasApi === null) hasApi = hasApiRoutes(api);
+
+  let base: string | null = null;
+  try {
+    const raw = await readViteBase(cwd);
+    if (raw !== null) base = baseToPrefix(raw);
+  } catch {
+    base = null;
+  }
+  if (base === null) base = detectBaseFallback(cwd);
+
+  return { base, hasApi };
 }
 
 /** True when the project depends on bini-ssg (static prerender + shells). */
@@ -181,49 +325,6 @@ function usesSsg(cwd = process.cwd()): boolean {
     return Boolean(deps['bini-ssg']);
   } catch {
     return false;
-  }
-}
-
-/**
- * When SSG is in use, require a bini-router that exports getShellRoutes.
- * A missing API would produce silently broken /blog/42 rewrites on every host.
- */
-function assertShellApiWhenSsg(cwd = process.cwd()): void {
-  if (!usesSsg(cwd)) return;
-  try {
-    // Resolve the project's own bini-router (works with file: / workspace links).
-    const routerPkg = path.join(cwd, 'node_modules', 'bini-router');
-    const entryCandidates = [
-      path.join(routerPkg, 'dist', 'index.js'),
-      path.join(routerPkg, 'dist', 'index.mjs'),
-      path.join(routerPkg, 'index.js'),
-    ];
-    let src: string | null = null;
-    for (const c of entryCandidates) {
-      if (existsSync(c)) {
-        src = readFileSync(c, 'utf8');
-        break;
-      }
-    }
-    // Also check the package exports / types for the symbol name.
-    const typesFile = path.join(routerPkg, 'dist', 'index.d.ts');
-    const types = existsSync(typesFile) ? readFileSync(typesFile, 'utf8') : '';
-    const hasApi =
-      (src && /\bgetShellRoutes\b/.test(src)) ||
-      (types && /\bgetShellRoutes\b/.test(types));
-    if (!hasApi) {
-      throw new Error(
-        'bini-ssg is installed but bini-router is too old (missing getShellRoutes).\n' +
-          '  Upgrade bini-router to a version that exports getShellRoutes / clientOnly,\n' +
-          '  then re-run bini-deploy. Without it, dynamic shells like /blog/42 will 404.',
-      );
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('getShellRoutes')) throw err;
-    // If bini-router is not resolvable yet, warn rather than hard-fail (fresh clone).
-    log.warn(
-      'Could not verify bini-router getShellRoutes. Ensure bini-router is installed and up to date when using bini-ssg.',
-    );
   }
 }
 
@@ -457,15 +558,24 @@ function isTypeScriptProject(): boolean {
   return false;
 }
 
-/** True when the API directory contains at least one route file. */
+/**
+ * Fallback scan for API route files, used only when the project's bini-router cannot be loaded.
+ * Mirrors the router: `_` / `.` entries, `.d.ts` and test / spec files are not routes.
+ */
 function hasApiRoutes(dir: string, depth = 0): boolean {
   if (depth > MAX_API_SCAN_DEPTH || !existsSync(dir)) return false;
   try {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name.startsWith('_') || entry.name.startsWith('.')) continue;
       if (entry.isDirectory()) {
+        if (entry.name === 'node_modules') continue;
         if (hasApiRoutes(path.join(dir, entry.name), depth + 1)) return true;
-      } else if ((API_EXTS as readonly string[]).includes(path.extname(entry.name))) {
+      } else {
+        const ext = path.extname(entry.name);
+        if (!(API_EXTS as readonly string[]).includes(ext)) continue;
+        if (entry.name.endsWith('.d.ts')) continue;
+        const stem = entry.name.slice(0, -ext.length).toLowerCase();
+        if (stem.endsWith('.test') || stem.endsWith('.spec')) continue;
         return true;
       }
     }
@@ -482,65 +592,58 @@ function relativeApiImport(outFile: string): string {
 }
 
 /**
- * Deno static server aligned with bini-server / bini-ssg shells:
- * exact page → [param] / [...slug] / [[...slug]] shell → 404.html
+ * Deno static server that behaves like a standard static host (and `vite preview`):
+ * real file → prerendered page → 200.html (SPA shell, status 200) → 404.html → index.html (plain SPA).
  */
 function getDenoStaticServer(base = ''): string {
   const baseLiteral = JSON.stringify(base);
-  return String.raw`// Serve the build's real 404.html (falls back to plain text if missing)
-const notFound = async () => {
-  try {
-    const page = await Deno.readFile('./dist/404.html');
-    return new Response(page, { status: 404, headers: { 'Content-Type': 'text/html' } });
-  } catch {
-    return new Response('File not found', { status: 404 });
-  }
-};
+  return String.raw`const DIST = './dist';
+const ROUTER_BASE = ${baseLiteral};
+
+const IMMUTABLE = 'public, max-age=31536000, immutable';
 
 const contentTypes = {
-  html: 'text/html',
-  css: 'text/css',
-  js: 'application/javascript',
-  mjs: 'application/javascript',
-  json: 'application/json',
-  txt: 'text/plain',
-  xml: 'application/xml',
+  html: 'text/html; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  js: 'application/javascript; charset=utf-8',
+  mjs: 'application/javascript; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  map: 'application/json; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  csv: 'text/csv; charset=utf-8',
+  xml: 'application/xml; charset=utf-8',
   svg: 'image/svg+xml',
   ico: 'image/x-icon',
   webmanifest: 'application/manifest+json',
   woff: 'font/woff',
   woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   avif: 'image/avif',
   gif: 'image/gif',
+  wasm: 'application/wasm',
+  pdf: 'application/pdf',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+  zip: 'application/zip',
 };
 
-const ROUTER_BASE = ${baseLiteral};
-
-const tryRead = async (p) => {
+const readFile = async (p) => {
   try {
-    return await Deno.readFile('./dist' + p);
+    return await Deno.readFile(DIST + p);
   } catch {
     return null;
   }
 };
 
-const tryStatDir = async (p) => {
-  try {
-    const info = await Deno.stat('./dist' + p);
-    return info.isDirectory;
-  } catch {
-    return false;
-  }
-};
-
-const htmlResponse = (body) =>
-  new Response(body, { headers: { 'Content-Type': 'text/html' } });
-
-/** Strip configured Vite base so lookups use the logical paths SSG wrote. */
+/** Strip configured Vite base so lookups use the logical paths the build wrote. */
 const stripBase = (pathname) => {
   if (!ROUTER_BASE) return pathname || '/';
   if (pathname === ROUTER_BASE || pathname === ROUTER_BASE + '/') return '/';
@@ -548,50 +651,25 @@ const stripBase = (pathname) => {
   return null;
 };
 
-/**
- * Walk dist looking for a shell that matches the remaining path segments.
- * Supports [param], [...slug] (required), and [[...slug]] (optional).
- */
-const findShell = async (segments) => {
-  const walk = async (dir, i) => {
-    if (i === segments.length) {
-      const exact = await tryRead(dir + '/index.html');
-      if (exact) return exact;
-      // Optional catch-all at end of path: /files → files/[[...path]]/index.html
-      try {
-        for await (const entry of Deno.readDir('./dist' + (dir || ''))) {
-          if (!entry.isDirectory) continue;
-          const name = entry.name;
-          if (!name.startsWith('[[...') || !name.endsWith(']')) continue;
-          const shell = await tryRead(dir + '/' + name + '/index.html');
-          if (shell) return shell;
-        }
-      } catch { /* ignore */ }
-      return null;
-    }
-    const exactDir = dir + '/' + segments[i];
-    if (await tryStatDir(exactDir)) {
-      const hit = await walk(exactDir, i + 1);
-      if (hit) return hit;
-    }
-    try {
-      for await (const entry of Deno.readDir('./dist' + (dir || ''))) {
-        if (!entry.isDirectory) continue;
-        const name = entry.name;
-        if (!name.startsWith('[') || !name.endsWith(']')) continue;
-        const sub = dir + '/' + name;
-        if (name.startsWith('[...') || name.startsWith('[[...')) {
-          const shell = await tryRead(sub + '/index.html');
-          if (shell) return shell;
-          continue;
-        }
-        const hit = await walk(sub, i + 1);
-        if (hit) return hit;
-      }
-    } catch { /* ignore */ }
-    return null;
-  };
-  return walk('', 0);
+const respond = (request, body, status, type, cache) =>
+  new Response(request.method === 'HEAD' ? null : body, {
+    status,
+    headers: { 'Content-Type': type, 'Cache-Control': cache },
+  });
+
+const html = (request, body, status = 200) => respond(request, body, status, contentTypes.html, 'no-cache');
+
+// Serve the build's real 404.html (falls back to plain text if missing)
+const notFound = async (request) => {
+  const page = await readFile('/404.html');
+  if (page) return html(request, page, 404);
+  return respond(request, new TextEncoder().encode('File not found'), 404, 'text/plain; charset=utf-8', 'no-cache');
+};
+
+const cacheFor = (file, ext) => {
+  if (file.startsWith('/assets/')) return IMMUTABLE;
+  if (ext === 'html') return 'no-cache';
+  return 'public, max-age=3600';
 };
 
 // Serve static files from dist (API requests are handled before this)
@@ -604,31 +682,51 @@ const serveStatic = async (request) => {
   try {
     pathname = decodeURIComponent(pathname);
   } catch {
-    return notFound();
+    return notFound(request);
   }
-  if (pathname.includes('..') || pathname.includes('\\') || pathname.includes('\0')) return notFound();
+  if (pathname.includes('\0') || pathname.includes('\\') || pathname.split('/').includes('..')) return notFound(request);
 
   const logical = stripBase(pathname);
-  if (logical === null) return notFound();
+  if (logical === null) return notFound(request);
 
-  if (/\.[a-zA-Z0-9]+$/.test(logical)) {
-    const file = await tryRead(logical);
-    if (!file) return notFound();
-    const ext = logical.split('.').pop();
-    return new Response(file, {
-      headers: { 'Content-Type': contentTypes[ext] || 'application/octet-stream' },
-    });
+  const clean = logical.replace(/\/+$/, '');
+  // Build internals and the compiled API bundle are never served as static files.
+  if (clean === '/api' || clean.startsWith('/api/') || clean === '/.bini' || clean.startsWith('/.bini/')) {
+    return notFound(request);
   }
 
-  const clean = logical.replace(/\/+$/, '') || '';
-  const page = await tryRead((clean || '') + '/index.html');
-  if (page) return htmlResponse(page);
+  // 1. A real file: assets, files from public/, or a page addressed by its file name.
+  if (clean) {
+    const file = await readFile(clean);
+    if (file) {
+      const ext = (clean.split('.').pop() || '').toLowerCase();
+      return respond(request, file, 200, contentTypes[ext] || 'application/octet-stream', cacheFor(clean, ext));
+    }
+  }
 
-  const segments = clean.split('/').filter(Boolean);
-  const shell = await findShell(segments);
-  if (shell) return htmlResponse(shell);
+  // A missing path with a known asset extension is a 404, not a page. Unknown extensions such as
+  // /blog/v1.2 are treated as page routes.
+  const last = clean.split('/').pop() || '';
+  const dot = last.lastIndexOf('.');
+  const ext = dot > 0 ? last.slice(dot + 1).toLowerCase() : '';
+  if (ext && ext !== 'html' && contentTypes[ext]) return notFound(request);
 
-  return notFound();
+  // 2. A prerendered page.
+  const page = await readFile(clean + '/index.html');
+  if (page) return html(request, page);
+
+  // 3. Any other page URL: the SPA shell with a 200 (standard host catch-all).
+  //    The client router renders the matching route or its not-found page.
+  const shell = await readFile('/200.html');
+  if (shell) return html(request, shell);
+
+  // 4. No 200.html: the build's 404 page, else a plain SPA's index.html.
+  const missing = await readFile('/404.html');
+  if (missing) return html(request, missing, 404);
+  const index = await readFile('/index.html');
+  if (index) return html(request, index);
+
+  return notFound(request);
 };`;
 }
 
@@ -666,7 +764,7 @@ function buildEntryContent(
     case 'cloudflare':
       lines.push(
         `// Only ${apiPath}/* reaches this Worker (run_worker_first in wrangler.toml).`,
-        `// Everything else is served by Workers Static Assets, including the real 404.html.`,
+        `// Everything else is served by Workers Static Assets, including its SPA fallback.`,
         `export default {`,
         `  async fetch(request, env, ctx) {`,
         `    const { pathname } = new URL(request.url);`,
@@ -752,7 +850,8 @@ function parseJsonObject(file: string): JsonObject | null {
 }
 
 // vercel.json cannot hold a marker comment, so a file counts as ours when it
-// has only the keys bini-deploy writes.
+// has only the keys bini-deploy writes. `base` is no longer written, but files from
+// older versions of bini-deploy still carry it and must stay recognisable.
 function isGeneratedVercelConfig(file: string): boolean {
   const json = parseJsonObject(file);
   return (
@@ -839,16 +938,16 @@ function cleanupPlatformArtifacts(hosting: Platform, ts: boolean, dryRun = false
   }
 }
 
+/** Public entry point (`--generate-entry`): reads the project, then writes the entry for one host. */
 export async function generateProductionEntry(platform: NonNodePlatform, apiDir?: string): Promise<void> {
+  const info = await resolveProjectInfo(process.cwd(), apiDir);
+  await writeProductionEntry(platform, info);
+}
+
+async function writeProductionEntry(platform: NonNodePlatform, info: ProjectInfo): Promise<void> {
   const cwd = process.cwd();
-  const srcApiDir = apiDir || path.join(cwd, 'src/app/api');
-
-  // SSG + outdated router would produce silently broken dynamic shells on every host.
-  assertShellApiWhenSsg(cwd);
-
+  const { hasApi, base } = info;
   const ts = isTypeScriptProject();
-  const hasApi = hasApiRoutes(srcApiDir);
-  const base = detectRouterBase(cwd);
 
   cleanupPlatformArtifacts(platform, ts);
 
@@ -901,11 +1000,11 @@ function canWriteConfig(platform: NonNodePlatform, file: string): boolean {
 async function generateHostingConfig(
   hosting: NonNodePlatform,
   projectName: string,
-  hasApi: boolean,
+  info: ProjectInfo,
 ): Promise<string | null> {
   const cwd = process.cwd();
   const pm = detectPackageManager();
-  const base = detectRouterBase(cwd);
+  const { base, hasApi } = info;
   const ssg = usesSsg(cwd);
 
   cleanupPlatformArtifacts(hosting, isTypeScriptProject());
@@ -917,7 +1016,6 @@ async function generateHostingConfig(
   const buildCommand = scriptCommand(pm, 'build');
   const writeConfig = canWriteConfig(hosting, outFile);
 
-  const apiSource = withBase(base, '/api');
   const apiSourceSplat = withBase(base, '/api/(.*)');
   const pageSource = withBase(base, '/((?!.*\\.[a-zA-Z0-9]+$).*)');
 
@@ -925,13 +1023,14 @@ async function generateHostingConfig(
     case 'netlify': {
       // The API runs as a Netlify Function (netlify/functions/api.mjs) that
       // declares its own path, so no [[edge_functions]] entry is needed.
-      // For SSG builds, prefer 404.html over SPA home-page fallback.
+      // For SSG builds, a URL with no file gets the 200.html SPA shell (the standard catch-all).
+      // Files, including prerendered pages, win over a redirect that is not forced.
       const config =
         `# ${GENERATED_MARKER} - do not edit.\n` +
         `[build]\n  command = "${buildCommand}"\n  publish = "dist"\n` +
         (hasApi ? `\n[functions]\n  included_files = ["dist/api/**"]\n` : '') +
         (ssg
-          ? `\n# SSG: serve the real 404 page instead of rewriting every miss to the home page.\n[[redirects]]\n  from = "/*"\n  to = "/404.html"\n  status = 404\n`
+          ? `\n# SSG: pages that were not prerendered get the SPA shell. Files always win.\n[[redirects]]\n  from = "/*"\n  to = "/200.html"\n  status = 200\n`
           : '');
       if (writeConfig) await writeFile(outFile, config);
 
@@ -945,9 +1044,8 @@ async function generateHostingConfig(
         removeGenerated(path.join(edgeDir, stale), isGeneratedFile, false);
       }
 
-      // With SSG, Netlify static hosting + 404.html is enough; the edge SPA
-      // fallback would send unknown routes to the home page. Only emit it for
-      // pure SPA (no bini-ssg).
+      // With SSG, the redirect rule above serves 200.html; an edge fallback to index.html
+      // would show the home page. Only emit it for a plain SPA (no bini-ssg).
       if (!ssg) {
         const excludedApi = withBase(base, '/api/*');
         const fallbackBody = ts
@@ -995,33 +1093,14 @@ export const config = { path: '/*', excludedPath: [${JSON.stringify(excludedApi)
 
     case 'vercel': {
       // API rewrite is always needed when routes exist.
-      // For SSG: do NOT blanket-rewrite pages to /index.html (that is the home
-      // page). Unknown paths should hit 404.html / filesystem shells.
-      // For SPA (no ssg): keep the classic client-router fallback.
+      // Pages: a rewrite runs only when no file matches, so assets and prerendered pages win.
+      // Any other page URL gets the SPA shell: 200.html for SSG builds, index.html for a plain SPA.
       const rewrites: Array<{ source: string; destination: string }> = [
-        ...(hasApi
-          ? [{ source: apiSourceSplat, destination: withBase(base, '/api/index') }]
-          : []),
+        ...(hasApi ? [{ source: apiSourceSplat, destination: withBase(base, '/api/index') }] : []),
+        { source: pageSource, destination: withBase(base, ssg ? '/200.html' : '/index.html') },
       ];
-      if (!ssg) {
-        rewrites.push({
-          source: pageSource,
-          destination: withBase(base, '/index.html'),
-        });
-      }
       if (writeConfig) {
-        await writeFile(
-          outFile,
-          JSON.stringify(
-            {
-              buildCommand,
-              ...(base ? { base } : {}),
-              rewrites,
-            },
-            null,
-            2,
-          ),
-        );
+        await writeFile(outFile, JSON.stringify({ buildCommand, rewrites }, null, 2));
       }
 
       if (hasApi && isTypeScriptProject()) {
@@ -1062,8 +1141,10 @@ export const config = { path: '/*', excludedPath: [${JSON.stringify(excludedApi)
       lines.push(`keep_vars = true`);
       lines.push('', '[assets]', 'directory = "./dist"');
       if (hasApi) lines.push('binding = "ASSETS"');
-      // Prefer the real 404.html from SSG over a soft SPA miss.
-      lines.push('not_found_handling = "404-page"');
+      // Cloudflare's standard SPA setting: a URL with no file gets /index.html with a 200.
+      // (Cloudflare has no setting that points to 200.html; in SSG builds /index.html is the prerendered home page,
+      // so main.tsx client-renders other URLs after it detects the URL stamp mismatch.)
+      lines.push('not_found_handling = "single-page-application"');
       if (hasApi) lines.push(`run_worker_first = ["${workerFirst}"]`);
       if (writeConfig) await writeFile(outFile, lines.join('\n') + '\n');
 
@@ -1189,7 +1270,7 @@ function readSigningEnv(): Record<string, string> {
 
 function uploadSecrets(githubRepo: string, targets?: NativeTarget[]): void {
   const env = readSigningEnv();
-  const slug = githubRepo.replace(/^https:\/\/github\.com\//, '');
+  const slug = repoSlug(githubRepo);
 
   if (Object.keys(env).length === 0) {
     log.warn(`No ${SIGNING_ENV_FILE} found. CI builds will be unsigned.`);
@@ -1532,7 +1613,7 @@ async function ensureGitIdentity(git: SimpleGit): Promise<void> {
 }
 
 function authHint(githubRepo: string, rawMessage: string): string {
-  const slug = githubRepo.replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '');
+  const slug = repoSlug(githubRepo);
   return (
     'Push failed: GitHub rejected the request.\n' +
     '  Configure git credentials for GitHub over HTTPS with Git Credential Manager (GCM),\n' +
@@ -1545,6 +1626,71 @@ function authHint(githubRepo: string, rawMessage: string): string {
     `  Repo: https://github.com/${slug}\n` +
     `Raw git error:\n${rawMessage.trim()}`
   );
+}
+
+/* ─────────────────────────── Keeping secrets out of git ─────────────────────────── */
+
+// Environment files and signing material. Example / template env files are meant to be committed.
+const SECRET_FILE_RE = /(^|\/)\.env(\.[^/]+)?$|\.(pfx|p12|jks|keystore|p8|mobileprovision)$/i;
+const SAFE_ENV_FILE_RE = /(^|\/)\.env\.(example|sample|template|defaults?)$/i;
+
+const isSecretFile = (file: string): boolean => SECRET_FILE_RE.test(file) && !SAFE_ENV_FILE_RE.test(file);
+
+/**
+ * `git add --all` would stage .env files and signing certificates that are not ignored. Before it runs, add the
+ * untracked ones (and node_modules) to .gitignore, and warn about any secret that is already tracked.
+ */
+async function ensureSecretsIgnored(git: SimpleGit): Promise<void> {
+  const cwd = process.cwd();
+  const gitignore = path.join(cwd, '.gitignore');
+  const additions: string[] = [];
+
+  const isIgnored = (rel: string): Promise<boolean> =>
+    git.raw(['check-ignore', '-q', rel]).then(
+      () => true,
+      () => false,
+    );
+
+  // First, so the listing below does not walk node_modules.
+  if (existsSync(path.join(cwd, 'node_modules')) && !(await isIgnored('node_modules'))) {
+    additions.push('node_modules');
+  }
+
+  const listFiles = async (args: string[]): Promise<string[]> => {
+    try {
+      const out = await git.raw(args);
+      return out.split('\n').map((l) => l.trim()).filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+
+  const untracked = await listFiles(['ls-files', '--others', '--exclude-standard']);
+  for (const file of untracked) {
+    if (isSecretFile(file)) additions.push(`/${file}`);
+  }
+
+  const tracked = (await listFiles(['ls-files'])).filter(isSecretFile);
+  for (const file of tracked) {
+    log.warn(
+      `${file} is already tracked by git, so ignoring it would not help. Remove it from the index with: git rm --cached "${file}"`,
+    );
+  }
+
+  if (additions.length === 0) return;
+
+  const existing = readTextSafe(gitignore) ?? '';
+  const lines = existing.split(/\r?\n/);
+  const toAdd = additions.filter((entry) => !lines.includes(entry));
+  if (toAdd.length === 0) return;
+
+  const prefix = existing === '' || existing.endsWith('\n') ? '' : '\n';
+  writeFileSync(
+    gitignore,
+    `${existing}${prefix}\n# Added by bini-deploy: keep secrets and dependencies out of git\n${toAdd.join('\n')}\n`,
+    'utf8',
+  );
+  log.warn(`Added to .gitignore so it is not pushed: ${toAdd.join(', ')}`);
 }
 
 /* ─────────────────────────── Branch selection ─────────────────────────── */
@@ -1684,6 +1830,7 @@ async function pushToGitHub(
 ): Promise<void> {
   const cwd = process.cwd();
   const branch = opts.branch ?? DEFAULT_BRANCH;
+  const remoteUrl = normalizeGithubUrl(githubRepo);
   const isGitRepo = existsSync(path.join(cwd, '.git'));
   const git = makeGit();
 
@@ -1694,21 +1841,25 @@ async function pushToGitHub(
     } catch (err) {
       throw new Error(`git init failed:\n${(err as Error).message}`);
     }
-    log.info(`Setting remote origin: ${githubRepo}`);
-    await git.addRemote('origin', githubRepo);
+    log.info(`Setting remote origin: ${remoteUrl}`);
+    await git.addRemote('origin', remoteUrl);
   } else {
     const remotes = await git.getRemotes(true).catch(() => []);
     const origin = remotes.find((r) => r.name === 'origin');
     if (origin) {
-      log.info(`Using existing remote: ${origin.refs.fetch || origin.refs.push}`);
+      // Credentials embedded in a remote URL are never printed.
+      log.info(`Using existing remote: ${normalizeGithubUrl(origin.refs.fetch || origin.refs.push)}`);
     } else {
-      log.info(`Setting remote origin: ${githubRepo}`);
-      await git.addRemote('origin', githubRepo);
+      log.info(`Setting remote origin: ${remoteUrl}`);
+      await git.addRemote('origin', remoteUrl);
     }
   }
 
   // Switch to the target branch BEFORE staging/committing so the commit lands on it.
   await switchToBranch(git, branch);
+
+  // Never stage .env files, signing certificates or node_modules by accident.
+  await ensureSecretsIgnored(git);
 
   log.step('Adding files to git...');
   await git.add(['--all']);
@@ -1764,7 +1915,7 @@ async function pushToGitHub(
 
     if (kind === 'not-found') {
       throw new Error(
-        `Push failed: repository not found at '${githubRepo}'.\n` +
+        `Push failed: repository not found at '${remoteUrl}'.\n` +
           `  - Confirm the repository exists and the URL is correct\n` +
           `  - Confirm your account has push access to it\n` +
           `Raw git error:\n${message.trim()}`,
@@ -1776,6 +1927,20 @@ async function pushToGitHub(
     }
 
     log.warn('Push rejected - the remote has commits that are not present locally.');
+
+    // The automatic merge below discards the remote's version of any conflicting file, so it never runs
+    // without someone present to agree to it.
+    if (!opts.interactive) {
+      throw new Error(
+        'Push rejected - the remote has commits that are not present locally.\n' +
+          'bini-deploy will not merge them automatically without a terminal, because that could discard remote changes.\n' +
+          'Merge them yourself, then push:\n' +
+          `  git pull origin ${branch} --allow-unrelated-histories\n` +
+          `  git push -u origin ${branch}\n\n` +
+          `Raw git error:\n${message.trim()}`,
+      );
+    }
+
     log.step('Attempting to fetch and merge remote changes...');
 
     try {
@@ -1792,6 +1957,17 @@ async function pushToGitHub(
         'remote version discarded. Files that only exist on the remote are ' +
         'still merged in normally.',
     );
+    const proceed = await confirm({
+      message: 'Merge with -X ours (your local files win on conflicts) and push?',
+      default: false,
+    });
+    if (!proceed) {
+      throw new Error(
+        'Push cancelled. Merge the remote changes yourself, then push:\n' +
+          `  git pull origin ${branch} --allow-unrelated-histories\n` +
+          `  git push -u origin ${branch}`,
+      );
+    }
 
     try {
       await git.raw([
@@ -1918,7 +2094,7 @@ ${c.heading('Options:')}
   --platform <targets>    web, or any of desktop, android, ios (comma-separated, e.g. desktop,android)
                           desktop = Windows + macOS + Linux from one workflow
   --hosting <name>        Hosting provider for web: node, netlify, vercel, cloudflare, deno
-  --repo <url>            GitHub repository URL
+  --repo <url>            GitHub repository URL (https, ssh or .git forms are all accepted)
   --branch, -b <name>     Branch to push to (default: the remote's default branch, else "main";
                           interactive runs show a list of the remote's branches)
   --generate-entry <host> Generate production entry file only (netlify, vercel, cloudflare, deno)
@@ -1929,8 +2105,15 @@ ${c.heading('Options:')}
 
 ${c.heading('Web API:')}
   Generated entries import fetch() from dist/api/index.mjs, which bini-router
-  writes during the build. src/app/api is not needed at runtime. CORS and the
-  Vite base are set in the build (biniroute({ cors })), not by bini-deploy.
+  writes during the build. src/app/api is not needed at runtime. CORS is set with
+  src/app/api/_cors.ts. The Vite base and the list of API routes are read from the
+  project's own vite.config and bini-router, so the adapters match the build.
+
+${c.heading('Git safety:')}
+  Before staging, .env files, signing certificates (.pfx, .p12, .jks, .keystore, .p8,
+  .mobileprovision) and node_modules that are not ignored are added to .gitignore.
+  If the push is rejected, bini-deploy only merges the remote changes after you confirm,
+  and never without a terminal.
 
 ${c.heading('Git auth:')}
   Pushes use git over HTTPS. Configure Git Credential Manager (GCM) once and git
@@ -2009,16 +2192,24 @@ async function getAnswersInteractive(): Promise<DeployAnswers> {
     const remotes = await git.getRemotes(true).catch(() => []);
     const origin = remotes.find((r) => r.name === 'origin');
     if (origin) {
-      githubRepo = origin.refs.fetch || origin.refs.push;
-      log.info(`Using existing git remote: ${githubRepo}`);
+      const candidate = normalizeGithubUrl(origin.refs.fetch || origin.refs.push);
+      if (GITHUB_URL_REGEX.test(candidate)) {
+        githubRepo = candidate;
+        log.info(`Using existing git remote: ${githubRepo}`);
+      } else {
+        log.warn(`The origin remote (${candidate}) is not a GitHub repository URL, so it will not be used.`);
+      }
     }
   }
 
   if (!githubRepo) {
-    githubRepo = await input({
-      message: 'GitHub repository URL?',
-      validate: (value: string) => GITHUB_URL_REGEX.test(value) || 'Please enter a valid GitHub repository URL',
-    });
+    githubRepo = normalizeGithubUrl(
+      await input({
+        message: 'GitHub repository URL?',
+        validate: (value: string) =>
+          GITHUB_URL_REGEX.test(normalizeGithubUrl(value)) || 'Please enter a valid GitHub repository URL',
+      }),
+    );
   }
 
   return {
@@ -2046,13 +2237,14 @@ async function getAnswersFromFlags(flags: {
 
   const { platform, targets } = parsePlatformArg(flags.platformArg);
   const webHosting = platform === 'web' ? flags.webHosting ?? 'node' : flags.webHosting;
+  const githubRepo = normalizeGithubUrl(flags.githubRepo);
 
   return {
     platform,
     targets,
     webHosting,
-    githubRepo: flags.githubRepo,
-    projectName: flags.githubRepo.split('/').pop() || 'my-app',
+    githubRepo,
+    projectName: githubRepo.split('/').pop() || 'my-app',
     skipPrompts: true,
   };
 }
@@ -2074,8 +2266,9 @@ function validateAnswers(answers: DeployAnswers): void {
     throw new Error('GitHub repository URL is required');
   }
 
+  answers.githubRepo = normalizeGithubUrl(answers.githubRepo);
   if (!GITHUB_URL_REGEX.test(answers.githubRepo)) {
-    throw new Error('Invalid GitHub repository URL');
+    throw new Error(`Invalid GitHub repository URL: ${answers.githubRepo}`);
   }
 }
 
@@ -2086,29 +2279,22 @@ async function executeDeployment(answers: DeployAnswers, dryRun: boolean): Promi
   try {
     const { platform, webHosting, githubRepo, projectName } = answers;
 
-    // Fail early when SSG is present but the router peer is too old.
-    if (platform === 'web') assertShellApiWhenSsg(process.cwd());
-
     if (platform === 'web' && webHosting && webHosting !== 'node') {
       if (dryRun) {
         spinner.stop();
         log.info(`Would generate the ${HOSTING_CONFIGS[webHosting].label} entry and configuration.`);
         cleanupPlatformArtifacts(webHosting, isTypeScriptProject(), true);
       } else {
-        spinner.message(`Generating production API entry for ${webHosting}...`);
+        spinner.message('Reading routes and base from the project...');
+        const info = await resolveProjectInfo(process.cwd());
 
-        try {
-          await generateProductionEntry(webHosting);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          // Missing getShellRoutes is a hard failure — continuing would ship broken shells.
-          if (msg.includes('getShellRoutes')) throw error;
-          log.warn(`Failed to generate production entry, but continuing...\n${msg}`);
-        }
+        // A missing entry would leave the host config pointing at a file that does not exist,
+        // so a failure here stops the deployment instead of continuing.
+        spinner.message(`Generating production API entry for ${webHosting}...`);
+        await writeProductionEntry(webHosting, info);
 
         spinner.message(`Generating ${HOSTING_CONFIGS[webHosting].label} configuration...`);
-        const hasApi = hasApiRoutes(path.join(process.cwd(), 'src/app/api'));
-        const configPath = await generateHostingConfig(webHosting, projectName, hasApi);
+        const configPath = await generateHostingConfig(webHosting, projectName, info);
         if (configPath) {
           log.info(`Generated ${path.relative(process.cwd(), configPath)}`);
         }

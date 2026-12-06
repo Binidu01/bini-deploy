@@ -14,11 +14,9 @@
 [![tauri](https://img.shields.io/badge/tauri-desktop%20%C2%B7%20android%20%C2%B7%20ios-24C8DB?labelColor=0a0a0a&style=flat-square&logo=tauri&logoColor=white)](#native-deployment)
 [![github actions](https://img.shields.io/badge/github%20actions-workflows-2088FF?labelColor=0a0a0a&style=flat-square&logo=githubactions&logoColor=white)](#native-deployment)
 
-**Deployment tooling for Bini.js projects: generates hosting files for web targets, copies CI workflows for native targets, and pushes the result to GitHub.**
+Deployment tooling for Bini.js projects. It generates hosting files for web targets, copies CI workflows for native targets, and pushes the result to GitHub.
 
-One CLI that prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Workers, or Deno Deploy, or for desktop, Android, and iOS builds on GitHub Actions, and then commits and pushes to a branch of your GitHub repository.
-
----
+One CLI prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Workers, or Deno Deploy, or for desktop, Android, and iOS builds on GitHub Actions, and then commits and pushes to a branch of your GitHub repository.
 
 ## Table of contents
 
@@ -36,22 +34,20 @@ One CLI that prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Wo
 - [Exit codes](#exit-codes)
 - [Troubleshooting](#troubleshooting)
 
----
-
 ## Features
 
 - **Web hosts.** Node, Netlify, Vercel, Cloudflare Workers, and Deno Deploy.
 - **Native targets.** Desktop (Windows, macOS, and Linux from one workflow), Android, and iOS, through GitHub Actions workflow templates.
 - **API entry generation.** For hosts that need one, writes a small entry that imports `fetch()` from the compiled API bundle `dist/api/index.mjs`.
+- **Standard SPA fallback.** Every host is configured with the usual single-page-app rule: a prerendered page or file is served as it is, and any other page URL gets the SPA shell. No rewrite file is added to your build output.
 - **TypeScript or JavaScript.** Entries are written as `.ts` or `.js` depending on the project.
-- **SSG-aware.** Detects `bini-ssg` and adjusts Netlify and Vercel fallbacks.
-- **Vite `base` support.** API paths and fallbacks include the detected base.
-- **Safe overwrites.** Files it writes carry a marker comment (or, for JSON, a recognizable shape); cleanup and overwrite checks only touch files it generated.
+- **SSG-aware.** Detects `bini-ssg` and points the fallback to `200.html` instead of `index.html`.
+- **Reads your project.** The Vite `base` and the list of API routes come from your own `vite.config` and `bini-router`, so the generated files match the build.
+- **Safe overwrites.** Files it writes carry a marker comment (or, for JSON, a recognizable shape). Cleanup and overwrite checks only touch files it generated.
+- **Secrets stay out of git.** Before staging, untracked `.env` files, signing certificates, and `node_modules` are added to `.gitignore`.
 - **Signing secrets.** Uploads values from `.env.signing` as GitHub repository secrets with the GitHub CLI, filtered by the selected native targets.
 - **Branch selection.** Pick the branch to push to with `--branch`, or choose from the remote's branches interactively.
 - **Dry run.** Preview what would be written or removed without pushing.
-
----
 
 ## Requirements
 
@@ -59,15 +55,13 @@ One CLI that prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Wo
 | --- | --- |
 | Node.js | A version whose `node:util` provides `styleText` and `parseArgs` |
 | `git` | Used through `simple-git` for every git operation |
-| A GitHub repository | An HTTPS URL such as `https://github.com/user/my-app` |
+| A GitHub repository | A GitHub URL such as `https://github.com/user/my-app` |
 | Git credentials | Pushes use git over HTTPS. The CLI recommends Git Credential Manager (see [Troubleshooting](#troubleshooting)) |
 | GitHub CLI (`gh`), logged in | Only for native deploys that upload signing secrets |
 | `create-bini-app` | Only for the optional signing step (`create-bini-app sign <target> --ci-only`). Resolved from `node_modules/.bin`, otherwise run through your package manager's runner |
 | A Bini.js project | For native deploys the CLI warns when `bini-router` is not in `package.json` |
 
 `bini-deploy` depends on `@clack/prompts`, `simple-git`, and `cross-spawn`. Output colors follow `NO_COLOR` and `FORCE_COLOR`.
-
----
 
 ## Usage
 
@@ -86,8 +80,6 @@ bini-deploy --platform desktop --repo https://github.com/user/my-app --dry-run
 bini-deploy --generate-entry netlify
 ```
 
----
-
 ## Options
 
 | Option | Description |
@@ -104,9 +96,7 @@ bini-deploy --generate-entry netlify
 
 Unknown options are an error.
 
-The repository URL must match `https://github.com/<owner>/<repo>`, where owner and repo contain only letters, digits, `_`, and `-` (no `.git` suffix).
-
----
+The repository can be written in any common GitHub form: `https://github.com/owner/repo`, with or without `www`, a trailing slash, or `.git`, and `git@github.com:owner/repo.git` or `ssh://git@github.com/owner/repo`. It is normalized to `https://github.com/owner/repo`, and any credentials in the URL are dropped so they are never printed or stored. Owner and repository names may contain letters, digits, `_`, `.`, and `-`.
 
 ## Interactive and non-interactive runs
 
@@ -114,13 +104,11 @@ The repository URL must match `https://github.com/<owner>/<repo>`, where owner a
 
 1. Choose platforms (Web, Desktop, Android, iOS). Web cannot be combined with the others.
 2. For web, choose a hosting provider.
-3. The repository comes from the existing `origin` remote when the project is already a git repository; otherwise you are asked for the URL.
+3. The repository comes from the existing `origin` remote when it is a GitHub repository; otherwise you are asked for the URL.
 4. Choose the branch (see [Branch selection](#branch-selection)).
 5. A summary is printed and you confirm before anything is written or pushed.
 
-**Non-interactive** (`--yes`): `--platform` and `--repo` are required; the branch comes from `--branch` or the remote default. Without `--yes` and without a TTY the CLI exits with an error asking you to pass `--yes` with the required options.
-
----
+**Non-interactive** (`--yes`): `--platform` and `--repo` are required, and the branch comes from `--branch` or the remote default. Without `--yes` and without a TTY the CLI exits with an error asking you to pass `--yes` with the required options.
 
 ## Web deployment
 
@@ -129,30 +117,38 @@ For hosts other than Node, `bini-deploy` generates an API entry (when needed) an
 ### Common behavior
 
 - **API entry.** Imports `dist/api/index.mjs`, which `bini-router` writes during the build and which exports `fetch(request, env?, ctx?)`. Routing, CORS, and base handling live in that bundle, not in the entry.
-- **No API routes.** The API directory is `src/app/api`. If it contains no `.ts` or `.js` route files (names starting with `_` or `.` are skipped), no API entry is written, except for Deno, whose entry is also its static file server.
+- **No API routes.** Whether the project has API routes is read from your own `bini-router`, with the same scan the router uses (falling back to a built-in scan of `src/app/api` when `bini-router` cannot be loaded). With no routes, no API entry is written, and one left over from an earlier run is removed, except for Deno, whose entry is also its static file server.
 - **Language.** `.ts` entries are written when `src/main.tsx` or `src/main.ts` exists, or, with no `src/main.*`, when `tsconfig.json` exists or `src/app` contains `.ts` or `.tsx` files. Otherwise `.js` is used.
-- **Vite `base`.** Read from `BINI_BASE`, `VITE_BASE`, or `BASE`; otherwise from a `base: '…'` string literal in `vite.config.ts`, `.js`, `.mts`, or `.mjs`. The value is normalized to a leading slash without a trailing one (empty for `/`, `.`, or `./`).
+- **Vite `base`.** Read from your own `vite.config`, so values such as `base: process.env.X` and function configs work. If Vite cannot be loaded, it falls back to `BINI_BASE`, `VITE_BASE`, or `BASE`, then to a `base: '…'` string literal in `vite.config.ts`, `.js`, `.mts`, or `.mjs`. The value is normalized to a leading slash without a trailing one (empty for `/`, `.`, or `./`).
 - **Package manager.** Detected from the lockfile (`bun.lockb`, `bun.lock`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`), defaulting to npm. It is used for the build command written into configs and in the printed next steps.
-- **`bini-ssg`.** When `bini-ssg` is in `dependencies` or `devDependencies`, the run stops unless the installed `bini-router` mentions `getShellRoutes` (found in `node_modules/bini-router`'s `dist/index.js`, `dist/index.mjs`, `index.js`, or `dist/index.d.ts`). If `bini-router` cannot be inspected, only a warning is printed.
+- **`bini-ssg`.** When `bini-ssg` is in `dependencies` or `devDependencies`, page fallbacks point to `200.html`, the SPA shell that `bini-ssg` writes. Without it, they point to `index.html`.
 - **Existing configs.** A config file that exists and was not generated by `bini-deploy` is left untouched, with a warning.
+
+### The fallback rule
+
+All hosts follow the same order, which is also how `vite preview` and `bini-server` behave:
+
+1. A real file, or a prerendered page (`about/index.html`), is served as it is.
+2. Any other page URL gets the SPA shell with status 200: `200.html` for `bini-ssg` builds, `index.html` for a plain SPA. The client router renders the matching page or its not-found page.
+3. Requests for missing files with an asset extension, such as `/missing.js`, are not rewritten.
 
 ### Per host
 
 | Host | Files | Details |
 | --- | --- | --- |
-| **Node** | None | The next steps point to your `build` and `start` scripts and to `bini-server`, which listens on `$PORT` (default 3000) |
-| **Netlify** | `netlify/functions/api.mjs`, `netlify.toml`, and (without `bini-ssg`) `netlify/edge-functions/spa-fallback.ts` or `.js` | The function exports a handler that calls `api.fetch(request)` and declares the paths `<base>/api` and `<base>/api/*`. `netlify.toml` sets the build command and `publish = "dist"`, adds `included_files = ["dist/api/**"]` when the project has API routes, and with `bini-ssg` adds a `[[redirects]]` rule from `/*` to `/404.html` with status `404`. Without `bini-ssg` the edge function rewrites page requests that would 404 to `<base>/index.html` and excludes `<base>/api/*` |
-| **Vercel** | `api/index.ts` or `.js`, `vercel.json`, and `api/tsconfig.json` for TypeScript projects with API routes | The entry exports `{ fetch }` that calls `api.fetch(request)`. `vercel.json` has `buildCommand`, `base` when one was detected, and `rewrites`: `<base>/api/(.*)` to `<base>/api/index` when the project has API routes, plus (without `bini-ssg`) a rewrite of page paths without a file extension to `<base>/index.html` |
-| **Cloudflare Workers** | `worker.ts` or `.js` (API routes only), `wrangler.toml`, `public/.assetsignore` | The Worker sends `<base>/api` and `<base>/api/*` to `api.fetch(request, env, ctx)` and everything else to `env.ASSETS.fetch(request)`. `wrangler.toml` has `name` (derived from the repository name, lowercased and sanitized to at most 63 characters, falling back to `my-app`), `main` and `compatibility_flags = ["nodejs_compat"]` when there are API routes, `compatibility_date = "2025-04-09"`, `keep_vars = true`, an `[assets]` section with `directory = "./dist"`, `binding = "ASSETS"` (API routes only), `not_found_handling = "404-page"`, and `run_worker_first = ["<base>/api/*"]` (API routes only). `public/.assetsignore` gets `/api/` and `/.bini/`; existing lines are kept |
-| **Deno Deploy** | `server/index.ts` or `.js` | A static server for `dist/` that also serves the API when the project has API routes. It listens on `PORT` (default 3000). For each request it strips the base, serves an existing file (paths containing `..`, `\`, or a null byte get the not-found response), then `<path>/index.html`, then a matching shell folder (`[param]`, `[...slug]`, or `[[...slug]]`), then `404.html` with status `404`. No separate config file is written |
+| Node | None | The next steps point to your `build` and `start` scripts and to `bini-server`, which listens on `$PORT` (default 3000) |
+| Netlify | `netlify/functions/api.mjs` (API routes only), `netlify.toml`, and (without `bini-ssg`) `netlify/edge-functions/spa-fallback.ts` or `.js` | The function calls `api.fetch(request)` and declares the paths `<base>/api` and `<base>/api/*`. `netlify.toml` sets the build command and `publish = "dist"`, adds `included_files = ["dist/api/**"]` when the project has API routes, and with `bini-ssg` adds a `[[redirects]]` rule from `/*` to `/200.html` with status `200`. Redirects that are not forced never override existing files, so prerendered pages and assets win. Without `bini-ssg` the edge function rewrites page requests that would 404 to `<base>/index.html` and excludes `<base>/api/*` |
+| Vercel | `api/index.ts` or `.js` (API routes only), `vercel.json`, and `api/tsconfig.json` for TypeScript projects with API routes | The entry exports `{ fetch }` that calls `api.fetch(request)`. `vercel.json` has `buildCommand` and `rewrites`: `<base>/api/(.*)` to `<base>/api/index` when the project has API routes, then page paths without a file extension to `<base>/200.html` (with `bini-ssg`) or `<base>/index.html`. Vercel applies rewrites only when no file matches |
+| Cloudflare Workers | `worker.ts` or `.js` (API routes only), `wrangler.toml`, `public/.assetsignore` | The Worker sends `<base>/api` and `<base>/api/*` to `api.fetch(request, env, ctx)` and everything else to `env.ASSETS.fetch(request)`. `wrangler.toml` has `name` (derived from the repository name, lowercased and sanitized to at most 63 characters, falling back to `my-app`), `main` and `compatibility_flags = ["nodejs_compat"]` when there are API routes, `compatibility_date = "2025-04-09"`, `keep_vars = true`, and an `[assets]` section with `directory = "./dist"`, `binding = "ASSETS"` and `run_worker_first = ["<base>/api/*"]` (API routes only), and `not_found_handling = "single-page-application"`. `public/.assetsignore` gets `/api/` and `/.bini/`, and existing lines are kept |
+| Deno Deploy | `server/index.ts` or `.js` | A static server for `dist/` that also serves the API when the project has API routes. It listens on `PORT` (default 3000). For each request it strips the base, never serves `/api` or `/.bini` as files, and then serves, in order, an existing file, `<path>/index.html`, `200.html` with status 200, `404.html` with status 404, and `index.html` for a plain SPA. A missing file with a known asset extension is a 404. Paths containing `..`, `\`, or a null byte get the not-found response. No separate config file is written |
+
+Cloudflare has no setting that points to `200.html`. Its single-page-app mode serves `index.html` with status 200 for any request that does not match a file. In a `bini-ssg` build that file is the pre-rendered home page, so a URL that was not pre-rendered shows it briefly before the client router renders the right page. All other hosts serve the empty `200.html` shell.
 
 The generated entries start with a marker comment and `// @ts-nocheck`, so TypeScript does not need declarations for the `.mjs` bundle.
 
 ### Next steps
 
 After a successful web deploy the CLI prints host-specific next steps: the build command, publish or entrypoint settings, where to add environment variables, and for Cloudflare the `wrangler deploy` command.
-
----
 
 ## Native deployment
 
@@ -178,9 +174,7 @@ Secret names uploaded per signing target:
 | Android | `ANDROID_KEY_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_PUBLISHER` |
 | iOS | `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `IOS_MOBILE_PROVISION`, `APPLE_DEVELOPMENT_TEAM`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8` |
 
-`.env.signing` uses `KEY=value` lines. Values written in POSIX single quotes (including multi-line values) are decoded before upload. The file is read from the project root and is never committed by `bini-deploy` itself, but see [Git and GitHub](#git-and-github): `git add --all` stages everything that is not ignored.
-
----
+`.env.signing` uses `KEY=value` lines. Values written in POSIX single quotes (including multi-line values) are decoded before upload. The file is read from the project root. `bini-deploy` adds an untracked `.env.signing` to `.gitignore` before staging (see [Git and GitHub](#git-and-github)).
 
 ## Git and GitHub
 
@@ -191,11 +185,14 @@ All git work goes through `simple-git`.
    - the target is checked out when it exists locally;
    - in a repository with no commits, the unborn branch is renamed to the target;
    - otherwise the target is created from the current work (your current branch is not renamed).
-3. **Stage.** `git add --all` stages everything not ignored by your `.gitignore`. Keep files such as `.env.signing`, `.env`, and key files in `.gitignore`.
-4. **Identity.** If `user.name` or `user.email` is not configured, interactive runs prompt for them and set them for the repository; non-interactive runs fail with instructions.
-5. **Commit.** Uses `--message`, a prompt (interactive, default `chore: add deployment configuration`), or the default. With nothing to commit it continues.
-6. **Push.** `git push origin HEAD:<branch> --set-upstream`.
-7. **Rejected push.** If the remote has commits you don't have, the CLI fetches the branch and merges `origin/<branch>` with `--allow-unrelated-histories -X ours` (your local version wins for conflicting files), then pushes again. If the merge fails, it prints the commands to finish manually.
+3. **Secrets stay out of git.** Before staging, untracked `.env` files (except `.env.example`, `.env.sample`, `.env.template`, and `.env.default`), signing certificates and keys (`.pfx`, `.p12`, `.jks`, `.keystore`, `.p8`, `.mobileprovision`), and `node_modules` are added to `.gitignore`, with a warning. A secret file that is already tracked is reported with the `git rm --cached` command to remove it from the index.
+4. **Stage.** `git add --all` stages everything not ignored.
+5. **Identity.** If `user.name` or `user.email` is not configured, interactive runs prompt for them and set them for the repository; non-interactive runs fail with instructions.
+6. **Commit.** Uses `--message`, a prompt (interactive, default `chore: add deployment configuration`), or the default. With nothing to commit it continues.
+7. **Push.** `git push origin HEAD:<branch> --set-upstream`.
+8. **Rejected push.** If the remote has commits you don't have:
+   - Interactive runs fetch the branch, explain that the merge keeps your local version of any conflicting file (`--allow-unrelated-histories -X ours`), and merge and push only after you confirm. If the merge fails, the commands to finish manually are printed.
+   - Non-interactive runs never merge. They stop with the commands to run yourself, because the merge could discard remote changes.
 
 Push errors are classified: authentication problems print a Git Credential Manager setup guide, a missing repository prints a "repository not found" message, and anything else prints the raw git error.
 
@@ -209,8 +206,6 @@ The branch is chosen once, after the answers are validated:
 
 The lookup uses `origin` when the project already has it, otherwise the repository URL. It needs the same credentials as pushing; for a private repository without credentials the list is empty and the CLI falls back to `main`.
 
----
-
 ## Dry run
 
 With `--dry-run`, nothing is pushed and no secrets are uploaded.
@@ -221,11 +216,9 @@ With `--dry-run`, nothing is pushed and no secrets are uploaded.
 
 Interactive dry runs skip the final confirmation.
 
----
-
 ## Generated files and cleanup
 
-Every generated file contains `Auto-generated by bini-deploy` (JSON files cannot, so they are recognized by their content: `vercel.json` when it has only `buildCommand`, `rewrites`, and `base`; `api/tsconfig.json` when it extends `../tsconfig.json` with an empty `types` list).
+Every generated file contains `Auto-generated by bini-deploy`. JSON files cannot hold a comment, so they are recognized by their content: `vercel.json` when it has only `buildCommand`, `rewrites`, and (from older versions) `base`, and `api/tsconfig.json` when it extends `../tsconfig.json` with an empty `types` list.
 
 When you deploy to a host, files generated earlier for the other hosts are removed:
 
@@ -238,8 +231,6 @@ When you deploy to a host, files generated earlier for the other hosts are remov
 
 Empty `netlify/functions`, `netlify/edge-functions`, `netlify`, `api`, and `server` folders are removed afterwards. Choosing Node or a native target removes all of the above. For the selected host, the entry generated for the other language (`.ts` vs `.js`) is removed. `public/.assetsignore` is not removed.
 
----
-
 ## Programmatic API
 
 ```ts
@@ -249,7 +240,7 @@ import type { Platform, NonNodePlatform, NativeTarget, SigningTarget, DeployAnsw
 
 | Export | Description |
 | --- | --- |
-| `generateProductionEntry(platform: NonNodePlatform, apiDir?: string): Promise<void>` | Writes the API entry for a host (the same as `--generate-entry`). `apiDir` defaults to `src/app/api` under the current working directory. Runs the `getShellRoutes` check first when `bini-ssg` is installed |
+| `generateProductionEntry(platform: NonNodePlatform, apiDir?: string): Promise<void>` | Writes the API entry for a host (the same as `--generate-entry`). It reads the Vite base and the API routes from your project first. `apiDir` defaults to `src/app/api` under the current working directory |
 | `Platform` | `'node' \| 'netlify' \| 'vercel' \| 'cloudflare' \| 'deno'` |
 | `NonNodePlatform` | `Platform` without `'node'` |
 | `NativeTarget` | `'desktop' \| 'android' \| 'ios'` |
@@ -257,8 +248,6 @@ import type { Platform, NonNodePlatform, NativeTarget, SigningTarget, DeployAnsw
 | `DeployAnswers` | The resolved answers: `platform`, `targets`, `webHosting`, `githubRepo`, `projectName`, `skipPrompts`, `commitMessage`, `branch` |
 
 The CLI only runs when the module is executed as the main script, not when it is imported.
-
----
 
 ## Exit codes
 
@@ -269,45 +258,68 @@ The CLI only runs when the module is executed as the main script, not when it is
 | `130` | Cancelled with a prompt cancel or `SIGINT` |
 | `143` | `SIGTERM` |
 
----
-
 ## Troubleshooting
 
-**`--platform is required when using --yes flag` / `--repo is required when using --yes flag`**
+### `--platform is required when using --yes flag` or `--repo is required when using --yes flag`
+
 Non-interactive runs need both options.
 
-**`Interactive mode requires a TTY`**
+### `Interactive mode requires a TTY`
+
 There is no terminal. Pass `--yes` with `--platform` and `--repo`.
 
-**`Invalid GitHub repository URL`**
-The URL must be `https://github.com/<owner>/<repo>` with letters, digits, `_`, and `-` only, and no `.git` suffix. The same check applies to an `origin` URL read from an existing repository.
+### `Invalid GitHub repository URL`
 
-**`Invalid branch name`**
+The URL must point to `github.com/<owner>/<repo>`. The same check applies to an `origin` URL read from an existing repository; an `origin` that is not a GitHub URL is ignored with a warning.
+
+### `Invalid branch name`
+
 `--branch` must be a valid git branch name and must not start with `-`.
 
-**`bini-router is too old (missing getShellRoutes)`**
-`bini-ssg` is installed but the installed `bini-router` does not mention `getShellRoutes`. Upgrade `bini-router` and run again. The check looks inside `node_modules/bini-router` in the project.
+### A dynamic URL returns 404 after deploying
 
-**`No Tauri project found`**
-Native deploys need `src-tauri/tauri.conf.json`. Run `create-bini-app add <desktop|android|ios>` first.
+The host is not using the generated fallback. Check that `netlify.toml`, `vercel.json`, `wrangler.toml`, or `server/index.ts` was generated and committed, and that your own config file did not block it (see below). The URL must also not be a missing file with an extension, such as `/missing.js`.
 
-**`Missing workflow template`**
-The package's `templates/workflows/<target>.yml` file was not found next to the installed package.
+### `<file> already exists and was not generated by bini-deploy`
 
-**`Git identity is not configured`**
-Set `user.name` and `user.email` with `git config`, or run interactively to be prompted.
-
-**`Push failed: GitHub rejected the request`**
-Configure Git Credential Manager and run again. On Windows, Git for Windows 2.29+ bundles it. On macOS, `brew install --cask git-credential-manager`. On Linux, install `git-credential-manager` and run `git config --global credential.helper manager`.
-
-**`GitHub CLI (gh) was not found or is not working`**
-Install `gh` and run `gh auth login`, or add the secrets by hand on the repository's `settings/secrets/actions` page.
-
-**`No .env.signing found. CI builds will be unsigned`**
-Run `create-bini-app sign <target> --ci-only` for each target, then run `bini-deploy` again.
-
-**`<file> already exists and was not generated by bini-deploy`**
 The existing config was left untouched. Merge the settings by hand, or remove the file and run again.
 
-**Automatic merge failed**
+### A URL that was not pre-rendered shows the home page briefly on Cloudflare
+
+Cloudflare's single-page-app mode serves `index.html`, which is the pre-rendered home page in a `bini-ssg` build. The client router then renders the right page. Other hosts serve the empty `200.html` shell.
+
+### `Could not read the route list` or API routes not detected
+
+`bini-deploy` asks your project's `bini-router` for the API routes and your `vite` for the base. If either cannot be loaded, it falls back to a built-in scan and to environment variables or a literal `base` in the config. Install dependencies and run again.
+
+### `No Tauri project found`
+
+Native deploys need `src-tauri/tauri.conf.json`. Run `create-bini-app add <desktop|android|ios>` first.
+
+### `Missing workflow template`
+
+The package's `templates/workflows/<target>.yml` file was not found next to the installed package.
+
+### `Git identity is not configured`
+
+Set `user.name` and `user.email` with `git config`, or run interactively to be prompted.
+
+### `Push failed: GitHub rejected the request`
+
+Configure Git Credential Manager and run again. On Windows, Git for Windows 2.29+ bundles it. On macOS, `brew install --cask git-credential-manager`. On Linux, install `git-credential-manager` and run `git config --global credential.helper manager`.
+
+### `Push rejected - the remote has commits that are not present locally`
+
+In a non-interactive run, merge the remote changes yourself and push, using the commands in the message. Interactive runs offer a merge that keeps your local files on conflicts, after you confirm.
+
+### `GitHub CLI (gh) was not found or is not working`
+
+Install `gh` and run `gh auth login`, or add the secrets by hand on the repository's `settings/secrets/actions` page.
+
+### `No .env.signing found. CI builds will be unsigned`
+
+Run `create-bini-app sign <target> --ci-only` for each target, then run `bini-deploy` again.
+
+### Automatic merge failed
+
 The remote and local histories conflict. Resolve the conflicts, commit, and push to the branch yourself; the error message lists the commands.
