@@ -11,21 +11,29 @@
 [![vercel](https://img.shields.io/badge/vercel-supported-ffffff?labelColor=0a0a0a&style=flat-square&logo=vercel&logoColor=white)](#web-deployment)
 [![cloudflare workers](https://img.shields.io/badge/cloudflare%20workers-supported-F38020?labelColor=0a0a0a&style=flat-square&logo=cloudflare&logoColor=white)](#web-deployment)
 [![deno deploy](https://img.shields.io/badge/deno%20deploy-supported-70ffaf?labelColor=0a0a0a&style=flat-square&logo=deno&logoColor=white)](#web-deployment)
+[![static hosts](https://img.shields.io/badge/static%20hosts-dist%20only-ffffff?labelColor=0a0a0a&style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMyAzaDE4YTEgMSAwIDAgMSAxIDF2NmExIDEgMCAwIDEtMSAxSDNhMSAxIDAgMCAxLTEtMVY0YTEgMSAwIDAgMSAxLTF6bTAgMTBoMThhMSAxIDAgMCAxIDEgMXY2YTEgMSAwIDAgMS0xIDFIM2ExIDEgMCAwIDEtMS0xdi02YTEgMSAwIDAgMSAxLTF6TTUuNSA1LjRhMS42IDEuNiAwIDEgMCAwIDMuMiAxLjYgMS42IDAgMCAwIDAtMy4yem0wIDEwYTEuNiAxLjYgMCAxIDAgMCAzLjIgMS42IDEuNiAwIDAgMCAwLTMuMnoiLz48L3N2Zz4%3D)](#static-hosts-publish-only-dist)
 [![tauri](https://img.shields.io/badge/tauri-desktop%20%C2%B7%20android%20%C2%B7%20ios-24C8DB?labelColor=0a0a0a&style=flat-square&logo=tauri&logoColor=white)](#native-deployment)
 [![github actions](https://img.shields.io/badge/github%20actions-workflows-2088FF?labelColor=0a0a0a&style=flat-square&logo=githubactions&logoColor=white)](#native-deployment)
 
-Deployment tooling for Bini.js projects. It generates hosting files for web targets, copies CI workflows for native targets, and pushes the result to GitHub.
+Deployment CLI for Bini.js projects. One command prepares your project for a host or a native build, then commits and pushes it to a branch of your GitHub repository.
 
-One CLI prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Workers, or Deno Deploy, or for desktop, Android, and iOS builds on GitHub Actions, and then commits and pushes to a branch of your GitHub repository.
+| Target | What `bini-deploy` does |
+| --- | --- |
+| Web: Node, Netlify, Vercel, Cloudflare Workers, Deno Deploy | Generates the API entry and the host configuration, then pushes the project |
+| Web: static host | Pushes only the built `dist/` folder to a branch you choose |
+| Native: desktop, Android, iOS | Copies the GitHub Actions workflows, uploads signing secrets, then pushes the project |
 
 ## Table of contents
 
 - [Features](#features)
 - [Requirements](#requirements)
-- [Usage](#usage)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Running the CLI](#running-the-cli)
 - [Options](#options)
 - [Interactive and non-interactive runs](#interactive-and-non-interactive-runs)
 - [Web deployment](#web-deployment)
+  - [Static hosts: publish only dist/](#static-hosts-publish-only-dist)
 - [Native deployment](#native-deployment)
 - [Git and GitHub](#git-and-github)
 - [Dry run](#dry-run)
@@ -33,10 +41,11 @@ One CLI prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Workers
 - [Programmatic API](#programmatic-api)
 - [Exit codes](#exit-codes)
 - [Troubleshooting](#troubleshooting)
+- [License](#license)
 
 ## Features
 
-- **Web hosts.** Node, Netlify, Vercel, Cloudflare Workers, and Deno Deploy.
+- **Web hosts.** Node, Netlify, Vercel, Cloudflare Workers, and Deno Deploy, plus a static mode that pushes only the built `dist/` folder to a branch you choose.
 - **Native targets.** Desktop (Windows, macOS, and Linux from one workflow), Android, and iOS, through GitHub Actions workflow templates.
 - **API entry generation.** For hosts that need one, writes a small entry that imports `fetch()` from the compiled API bundle `dist/api/index.mjs`.
 - **Standard SPA fallback.** Every host is configured with the usual single-page-app rule: a prerendered page or file is served as it is, and any other page URL gets the SPA shell. No rewrite file is added to your build output.
@@ -63,38 +72,99 @@ One CLI prepares a Bini.js project for Node, Netlify, Vercel, Cloudflare Workers
 
 `bini-deploy` depends on `@clack/prompts`, `simple-git`, and `cross-spawn`. Output colors follow `NO_COLOR` and `FORCE_COLOR`.
 
-## Usage
+## Installation
+
+Install it as a development dependency of your Bini.js project:
 
 ```bash
-bini-deploy [options]
+npm install --save-dev bini-deploy
 ```
 
-Examples:
+```bash
+pnpm add --save-dev bini-deploy
+```
 
 ```bash
+yarn add --dev bini-deploy
+```
+
+```bash
+bun add --dev bini-deploy
+```
+
+You can also run it without installing it. See [Running the CLI](#running-the-cli).
+
+## Quick start
+
+The examples in this document write the command as `bini-deploy`. Run it with your package manager as shown in [Running the CLI](#running-the-cli).
+
+```bash
+# Interactive: choose platform, host, repository and branch
 bini-deploy
+
+# Web host, no prompts
 bini-deploy --platform web --hosting vercel --repo https://github.com/user/my-app --yes
-bini-deploy --platform web --hosting netlify --repo https://github.com/user/my-app --branch production --yes
-bini-deploy --platform desktop,android,ios --repo https://github.com/user/my-app -y
-bini-deploy --platform desktop --repo https://github.com/user/my-app --dry-run
+
+# Only the built dist/ folder, to a branch you choose
+bini-deploy --platform web --hosting static --repo https://github.com/user/my-app --branch site -m "Publish" --yes
+
+# Desktop, Android and iOS builds on GitHub Actions
+bini-deploy --platform desktop,android,ios --repo https://github.com/user/my-app --yes
+
+# Preview what would change, without writing or pushing anything
+bini-deploy --platform web --hosting netlify --repo https://github.com/user/my-app --dry-run
+
+# Only write the API entry file for a host
 bini-deploy --generate-entry netlify
 ```
+
+## Running the CLI
+
+| Package manager | Installed in the project | Without installing |
+| --- | --- | --- |
+| npm | `npx bini-deploy` | `npx bini-deploy` |
+| pnpm | `pnpm exec bini-deploy` | `pnpm dlx bini-deploy` |
+| Yarn | `yarn bini-deploy` | `yarn dlx bini-deploy` (Yarn 2 and newer) |
+| Bun | `bunx bini-deploy` | `bunx bini-deploy` |
+
+Every option in the [Options](#options) table can be added to any of these commands, for example `npx bini-deploy --platform web --hosting vercel --repo https://github.com/user/my-app --yes`.
+
+**As a package script.** Add a script to `package.json`:
+
+```json
+{
+  "scripts": {
+    "deploy": "bini-deploy"
+  }
+}
+```
+
+and pass options to it with your package manager's usual syntax:
+
+| Package manager | Command |
+| --- | --- |
+| npm | `npm run deploy -- --dry-run` |
+| pnpm | `pnpm run deploy -- --dry-run` |
+| Yarn | `yarn deploy --dry-run` |
+| Bun | `bun run deploy --dry-run` |
+
+> **pnpm:** pnpm has its own built-in `deploy` command (it deploys a workspace package) and reads flags such as `--help` itself. `pnpm deploy --help` therefore prints pnpm's help, and `pnpm deploy --platform web ...` can be rejected before your script starts. Use `pnpm run deploy -- <options>`, `pnpm exec bini-deploy <options>`, or give the script another name.
 
 ## Options
 
 | Option | Description |
 | --- | --- |
 | `--platform <targets>` | `web`, or any of `desktop`, `android`, `ios` (comma-separated). `web` cannot be combined with the others. `windows`, `macos`, and `linux` are accepted as aliases of `desktop` and print a warning |
-| `--hosting <name>` | Web only: `node`, `netlify`, `vercel`, `cloudflare`, `deno`. With `--yes` it defaults to `node` |
+| `--hosting <name>` | Web only: `node`, `netlify`, `vercel`, `cloudflare`, `deno`, `static` (not case-sensitive). With `--yes` it defaults to `node`. Any other value is an error |
 | `--repo <url>` | GitHub repository URL |
-| `--branch`, `-b <name>` | Branch to push to. Default: the remote's default branch, otherwise `main`. Interactive runs show a list of the remote's branches |
-| `--generate-entry <host>` | Generate the production entry file only (`netlify`, `vercel`, `cloudflare`, `deno`) and exit |
+| `--branch`, `-b <name>` | Branch to push to. Default: the remote's default branch, otherwise `main`. Interactive runs show a list of the remote's branches. |
+| `--generate-entry <host>` | Generate the production entry file only (`netlify`, `vercel`, `cloudflare`, `deno`; not case-sensitive) and exit. `node` and any other value are an error |
 | `--message`, `-m <text>` | Commit message. Default: `chore: add deployment configuration` (prompted for in interactive runs) |
 | `--dry-run` | Show what would be written, removed, and pushed, but do nothing |
 | `--yes`, `-y` | Skip prompts. Requires `--platform` and `--repo` |
 | `--help`, `-h` | Print help |
 
-Unknown options are an error.
+Unknown options, and unknown values for `--hosting` or `--generate-entry`, are an error. They are rejected before any file is written or removed.
 
 The repository can be written in any common GitHub form: `https://github.com/owner/repo`, with or without `www`, a trailing slash, or `.git`, and `git@github.com:owner/repo.git` or `ssh://git@github.com/owner/repo`. It is normalized to `https://github.com/owner/repo`, and any credentials in the URL are dropped so they are never printed or stored. Owner and repository names may contain letters, digits, `_`, `.`, and `-`.
 
@@ -140,11 +210,39 @@ All hosts follow the same order, which is also how `vite preview` and `bini-serv
 | Netlify | `netlify/functions/api.mjs` (API routes only), `netlify.toml`, and (without `bini-ssg`) `netlify/edge-functions/spa-fallback.ts` or `.js` | The function calls `api.fetch(request)` and declares the paths `<base>/api` and `<base>/api/*`. `netlify.toml` sets the build command and `publish = "dist"`, adds `included_files = ["dist/api/**"]` when the project has API routes, and with `bini-ssg` adds a `[[redirects]]` rule from `/*` to `/200.html` with status `200`. Redirects that are not forced never override existing files, so prerendered pages and assets win. Without `bini-ssg` the edge function rewrites page requests that would 404 to `<base>/index.html` and excludes `<base>/api/*` |
 | Vercel | `api/index.ts` or `.js` (API routes only), `vercel.json`, and `api/tsconfig.json` for TypeScript projects with API routes | The entry exports `{ fetch }` that calls `api.fetch(request)`. `vercel.json` has `buildCommand` and `rewrites`: `<base>/api/(.*)` to `<base>/api/index` when the project has API routes, then page paths without a file extension to `<base>/200.html` (with `bini-ssg`) or `<base>/index.html`. Vercel applies rewrites only when no file matches |
 | Cloudflare Workers | `worker.ts` or `.js` (API routes only), `wrangler.toml`, `public/.assetsignore` | The Worker sends `<base>/api` and `<base>/api/*` to `api.fetch(request, env, ctx)` and everything else to `env.ASSETS.fetch(request)`. `wrangler.toml` has `name` (derived from the repository name, lowercased and sanitized to at most 63 characters, falling back to `my-app`), `main` and `compatibility_flags = ["nodejs_compat"]` when there are API routes, `compatibility_date = "2025-04-09"`, `keep_vars = true`, and an `[assets]` section with `directory = "./dist"`, `binding = "ASSETS"` and `run_worker_first = ["<base>/api/*"]` (API routes only), and `not_found_handling = "single-page-application"`. `public/.assetsignore` gets `/api/` and `/.bini/`, and existing lines are kept |
+| Static host | None. Nothing in your project is written or removed | Pushes the contents of `dist/` to the branch you choose, and nothing else. See [Static hosts](#static-hosts-publish-only-dist) |
 | Deno Deploy | `server/index.ts` or `.js` | A static server for `dist/` that also serves the API when the project has API routes. It listens on `PORT` (default 3000). For each request it strips the base, never serves `/api` or `/.bini` as files, and then serves, in order, an existing file, `<path>/index.html`, `200.html` with status 200, `404.html` with status 404, and `index.html` for a plain SPA. A missing file with a known asset extension is a 404. Paths containing `..`, `\`, or a null byte get the not-found response. No separate config file is written |
 
 Cloudflare has no setting that points to `200.html`. Its single-page-app mode serves `index.html` with status 200 for any request that does not match a file. In a `bini-ssg` build that file is the pre-rendered home page, so a URL that was not pre-rendered shows it briefly before the client router renders the right page. All other hosts serve the empty `200.html` shell.
 
 The generated entries start with a marker comment and `// @ts-nocheck`, so TypeScript does not need declarations for the `.mjs` bundle.
+
+### Static hosts: publish only dist/
+
+Use `--hosting static` to push only the built files. Your source code is not pushed.
+
+```bash
+npm run build   # or the build command of your package manager
+bini-deploy --platform web --hosting static --repo https://github.com/user/my-app --branch site -m "Publish" --yes
+```
+
+You choose the branch and the commit message, the same way as for the other hosts:
+
+- **Branch:** `--branch`, or in interactive runs a list of the remote's branches with the default pre-selected and a "New branch..." entry. With `--yes` and no `--branch`, the remote's default branch (else `main`) is used, which the safety check below then refuses.
+- **Commit message:** `--message` / `-m`, or a prompt in interactive runs (Enter keeps `chore: publish dist`).
+
+What happens:
+
+1. `dist/` must exist, so run your build first. With no `index.html` in it, a warning is printed.
+2. The contents of `dist/` are copied to a temporary folder. **Excluded from the push:** `dist/api/` (the compiled API, which a static host cannot run) and `dist/.bini/`. A `.nojekyll` file is added when it is missing, so GitHub Pages does not run Jekyll on the files; other hosts ignore it.
+3. That folder gets its own one-commit history and is pushed to the branch with a force push.
+4. Your project's own git repository, working tree and branches are never touched, and no file in your project is written or removed.
+
+The branch is replaced on every publish, so it must not hold anything you want to keep. If you pick `main`, `master`, the repository's default branch, or the branch you currently have checked out, interactive runs ask for an explicit confirmation (the default answer is No), and runs without prompts refuse.
+
+`--dry-run` shows the target branch and repository without pushing.
+
+After publishing, the CLI prints two next steps: that only `dist/` was pushed, to the branch you chose, and that you should connect the GitHub repo to your static server.
 
 ### Next steps
 
@@ -212,6 +310,7 @@ With `--dry-run`, nothing is pushed and no secrets are uploaded.
 
 - **Web (non-Node hosts).** Logs that the entry and configuration would be generated and lists generated files from other hosts that would be removed.
 - **Web (Node).** Lists generated hosting files that would be removed.
+- **Web (static).** Shows the branch and repository that `dist/` would be published to.
 - **Native.** Lists the workflow files that would be written and the generated web files that would be removed, and notes that secrets would be uploaded.
 
 Interactive dry runs skip the final confirmation.
@@ -229,7 +328,7 @@ When you deploy to a host, files generated earlier for the other hosts are remov
 | Cloudflare | `worker.ts` / `.js`, `wrangler.toml` |
 | Deno | `server/index.ts` / `.js` |
 
-Empty `netlify/functions`, `netlify/edge-functions`, `netlify`, `api`, and `server` folders are removed afterwards. Choosing Node or a native target removes all of the above. For the selected host, the entry generated for the other language (`.ts` vs `.js`) is removed. `public/.assetsignore` is not removed.
+Empty `netlify/functions`, `netlify/edge-functions`, `netlify`, `api`, and `server` folders are removed afterwards. Choosing Node or a native target removes all of the above. Choosing `static` removes nothing. For the selected host, the entry generated for the other language (`.ts` vs `.js`) is removed. `public/.assetsignore` is not removed.
 
 ## Programmatic API
 
@@ -241,13 +340,13 @@ import type { Platform, NonNodePlatform, NativeTarget, SigningTarget, DeployAnsw
 | Export | Description |
 | --- | --- |
 | `generateProductionEntry(platform: NonNodePlatform, apiDir?: string): Promise<void>` | Writes the API entry for a host (the same as `--generate-entry`). It reads the Vite base and the API routes from your project first. `apiDir` defaults to `src/app/api` under the current working directory |
-| `Platform` | `'node' \| 'netlify' \| 'vercel' \| 'cloudflare' \| 'deno'` |
-| `NonNodePlatform` | `Platform` without `'node'` |
+| `Platform` | `'node' \| 'netlify' \| 'vercel' \| 'cloudflare' \| 'deno' \| 'static'` |
+| `NonNodePlatform` | The hosts that get a generated API entry: `Platform` without `'node'` and `'static'` |
 | `NativeTarget` | `'desktop' \| 'android' \| 'ios'` |
 | `SigningTarget` | `'windows' \| 'macos' \| 'linux' \| 'android' \| 'ios'` |
 | `DeployAnswers` | The resolved answers: `platform`, `targets`, `webHosting`, `githubRepo`, `projectName`, `skipPrompts`, `commitMessage`, `branch` |
 
-The CLI only runs when the module is executed as the main script, not when it is imported.
+The CLI only runs when the module is executed as the main script, not when it is imported. Host names are checked by the CLI options, not by `generateProductionEntry`, which relies on the `NonNodePlatform` type.
 
 ## Exit codes
 
@@ -259,6 +358,22 @@ The CLI only runs when the module is executed as the main script, not when it is
 | `143` | `SIGTERM` |
 
 ## Troubleshooting
+
+### `Unknown hosting` or `Unknown host ... for --generate-entry`
+
+The value is not one of the listed hosts. `--hosting` accepts `node`, `netlify`, `vercel`, `cloudflare`, and `deno`. `--generate-entry` accepts the same list without `node`, because Node needs no entry file.
+
+### `pnpm deploy --help` shows pnpm's help, or pnpm rejects a flag such as `--generate-entry`
+
+`deploy` is also a built-in pnpm command, and pnpm handles the flags first. Use `pnpm exec bini-deploy <options>` or `pnpm run deploy -- <options>` (see [Running the CLI](#running-the-cli)).
+
+### `dist/ was not found or is empty`
+
+`--hosting static` publishes the build output, so build first (for example `npm run build`) and run `bini-deploy` again.
+
+### `Refusing to publish dist/ to "<branch>"`
+
+The branch is `main`, `master`, the repository's default branch, or the branch you have checked out, and publishing would replace it with the contents of `dist/`. Without prompts this is refused. Pass a different branch with `--branch`.
 
 ### `--platform is required when using --yes flag` or `--repo is required when using --yes flag`
 
@@ -323,3 +438,7 @@ Run `create-bini-app sign <target> --ci-only` for each target, then run `bini-de
 ### Automatic merge failed
 
 The remote and local histories conflict. Resolve the conflicts, commit, and push to the branch yourself; the error message lists the commands.
+
+## License
+
+See the `LICENSE` file in the package.
